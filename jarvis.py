@@ -323,7 +323,7 @@ class JarvisAgentBrain:
         # ── Clients ──
         self.google_client = None
         self.groq_client = None
-        self.model_name = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
+        self.model_name = os.getenv("GEMINI_MODEL", "gemini-1.5-flash-latest")
         self.active_cache = None
         self.cache_ttl = int(os.getenv("CACHE_TTL_SECONDS", "7200"))
 
@@ -3080,7 +3080,7 @@ def process_user_input(user_input, conversation_history, current_voice="en_male"
         )
 
     # ============================================================
-    # 1st PRIORITY — Groq (ultra-fast, with native function calling)
+    # 1st PRIORITY — Groq (ultra-fast, primary provider)
     # ============================================================
     if USE_GROQ:
         try:
@@ -3098,25 +3098,24 @@ def process_user_input(user_input, conversation_history, current_voice="en_male"
 
             result = _parse_chat_response(response, "Groq")
             if "response" not in result:
-                lang = result.get("response_language", "en")
-                result["response"] = (
-                    "नमस्ते! कैसे मदद करूँ?" if lang == "hi" else "Hello! How can I help?"
-                )
+                result["response"] = "I'll help you with that request."
             return result
 
         except Exception as e:
-            print(f"  [Groq Error]: {type(e).__name__}: {e}")
-
-            # ── FIX: If function calling failed, retry WITHOUT tools ──
+            err_msg = str(e).lower()
+            is_limit_error = any(k in err_msg for k in [
+                "rate limit", "429", "resource exhausted", "quota", "exceeded",
+                "token", "expired", "unauthorized", "401", "403", "forbidden"
+            ])
             if _is_function_call_error(e):
-                print("  ⚠ Groq function calling failed. Retrying without tools...")
+                print("  [Groq function calling failed. Retrying without tools...]")
                 try:
                     start_time = time.time()
                     response = groq_client.chat.completions.create(
                         model=GROQ_MODEL_NAME,
                         messages=context_messages,
                         temperature=0.6,
-                        max_tokens=8192,  # More tokens for embedded tool call JSON
+                        max_tokens=8192,
                     )
                     elapsed = time.time() - start_time
                     print(f"  [Groq text response: {elapsed:.2f}s]")
@@ -3130,19 +3129,46 @@ def process_user_input(user_input, conversation_history, current_voice="en_male"
 
                 except Exception as retry_e:
                     print(f"  [Groq retry also failed]: {retry_e}")
-
-            # ── Token / rate-limit errors → show message and give up ──
-            if _is_token_error(e):
-                print("  ⚠ Groq token exhausted / rate-limited.")
+                    if any(k in str(retry_e).lower() for k in [
+                        "rate limit", "429", "quota", "exceeded", "token", "expired"
+                    ]):
+                        print("  [Groq also rate-limited — trying Gemini free model...]")
+                    else:
+                        print(f"  [Groq failed — trying Gemini free model...]")
+            elif is_limit_error:
+                print(f"  [Groq limit reached: {type(e).__name__}] — trying Gemini free model...")
             else:
-                print("  ⚠ Groq failed.")
-
-        # Mark Groq as failed for this session
-        globals()['USE_GROQ'] = False
-
+                print(f"  [Groq failed — trying Gemini free model...]")
     # ============================================================
-    # 2nd PRIORITY — Cerebras Cloud (OpenAI-compatible, fast fallback)
-    # Model is auto-resolved (see CEREBRAS_MODEL_NAME above).
+    # 2nd PRIORITY — Gemini Free Model (seamless fallback when Groq limits hit)
+    # ============================================================
+    if jarvis_brain.google_available():
+        try:
+            start_time = time.time()
+            gemini_prompt = system_prompt + "\n\nUser: " + user_input
+            response_text = jarvis_brain.ask_agent(
+                prompt=gemini_prompt,
+                system_instruction="You are Jarvis's elite coding core. Respond with valid JSON only."
+            )
+            elapsed = time.time() - start_time
+            print(f"  [Gemini free model fallback: {elapsed:.2f}s]")
+
+            result = _parse_text_json_response(response_text)
+            if "response" not in result:
+                result["response"] = "I'll help you with that request."
+            return result
+
+        except Exception as e:
+            err_msg = str(e).lower()
+            if any(k in err_msg for k in [
+                "rate limit", "429", "resource exhausted", "quota", "exceeded",
+                "token", "expired", "unauthorized", "401", "403", "forbidden"
+            ]):
+                print(f"  [Gemini also rate-limited: {type(e).__name__}] — trying Cerebras...")
+            else:
+                print(f"  [Gemini Error: {type(e).__name__}: {e}] — trying Cerebras...")
+    # ============================================================
+    # 3rd PRIORITY — Cerebras Cloud (OpenAI-compatible, final fallback)
     # ============================================================
     if USE_CEREBRAS:
         try:
@@ -3167,31 +3193,9 @@ def process_user_input(user_input, conversation_history, current_voice="en_male"
         except Exception as e:
             print(f"  [Cerebras Error]: {type(e).__name__}: {e}")
             if _is_token_error(e):
-                print("  ⚠ Cerebras token exhausted / rate-limited.")
+                print("  [Cerebras token exhausted / rate-limited.]")
             else:
-                print("  ⚠ Cerebras failed.")
-
-    # ============================================================
-    # 3rd PRIORITY — Gemini via JarvisAgentBrain (Context Caching + Key Rotation)
-    # ============================================================
-    if jarvis_brain.google_available():
-        try:
-            start_time = time.time()
-            gemini_prompt = system_prompt + "\n\nUser: " + user_input
-            response_text = jarvis_brain.ask_agent(
-                prompt=gemini_prompt,
-                system_instruction="You are Jarvis's elite coding core. Respond with valid JSON only."
-            )
-            elapsed = time.time() - start_time
-            print(f"  [Gemini via JarvisAgentBrain: {elapsed:.2f}s]")
-
-            result = _parse_text_json_response(response_text)
-            if "response" not in result:
-                result["response"] = "I'll help you with that request."
-            return result
-
-        except Exception as e:
-            print(f"  [Gemini Error via JarvisAgentBrain]: {type(e).__name__}: {e}")
+                print("  [Cerebras failed.]")
 
     # ============================================================
     # ALL PROVIDERS FAILED — graceful error message

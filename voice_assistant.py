@@ -60,7 +60,7 @@ import sounddevice as sd
 
 # ── 1. LLM Provider — Gemini 3.1 Flash Live Preview (NATIVE, no fallback) ──
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or "your-gemini-api-key-here"
-GEMINI_MODEL = os.getenv("GEMINI_MODEL") or "gemini-3.1-flash-live-preview"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL") or "gemini-1.5-flash"
 
 if not GEMINI_API_KEY or GEMINI_API_KEY == "your-gemini-api-key-here":
     print("⚠  No GEMINI_API_KEY found. Set it in .env or edit the script.")
@@ -91,6 +91,31 @@ gemini_model = genai.GenerativeModel(
     generation_config=generation_config,
     safety_settings=safety_settings,
 )
+
+# ── 1b. Fallback Providers — Groq & Cerebras (used when Gemini limits are hit) ──
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+CEREBRAS_API_KEY = os.getenv("CEREBRAS_API_KEY")
+
+groq_client = None
+cerebras_client = None
+GROQ_MODEL_NAME = None
+CEREBRAS_MODEL_NAME = None
+
+try:
+    import groq as _groq_module
+    if GROQ_API_KEY:
+        groq_client = _groq_module.Groq(api_key=GROQ_API_KEY)
+        print("  ✓ Groq fallback client initialized")
+except ImportError:
+    print("  ⚠ Groq SDK not installed. Run: pip install groq")
+
+try:
+    from cerebras.cloud.sdk import Cerebras as _CerebrasModule
+    if CEREBRAS_API_KEY:
+        cerebras_client = _CerebrasModule(api_key=CEREBRAS_API_KEY)
+        print("  ✓ Cerebras fallback client initialized")
+except ImportError:
+    print("  ⚠ Cerebras SDK not installed. Run: pip install cerebras-cloud-sdk")
 
 # ── 2. Wake word ────────────────────────────────────────────────────────────
 WAKE_WORD = "Jarvis"
@@ -313,17 +338,21 @@ def speak(text: str) -> None:
 def ask_llm(user_input: str) -> str:
     """
     Send user input to Gemini 3.1 Flash Live Preview natively.
+    Falls back to Groq, then Cerebras when Gemini hits rate-limit/quota/token-expiry.
     Maintains conversation history for natural context.
     """
     global conversation_history
 
+    gemini_error = None
+
+    # ── Try Gemini (primary) ──
     try:
         messages = [{"role": "user", "parts": [SYSTEM_PROMPT]}]
-        
+
         # Add last 3 exchanges for context
         for msg in conversation_history[-6:]:
             messages.append(msg)
-        
+
         messages.append({"role": "user", "parts": [user_input]})
 
         start_time = time.time()
@@ -332,7 +361,7 @@ def ask_llm(user_input: str) -> str:
             stream=False,
         )
         elapsed = time.time() - start_time
-        print(f"  ⚡ [Gemini 3.1 Flash Live responded in {elapsed:.2f}s]")
+        print(f"  ➡ [Gemini 3.1 Flash Live responded in {elapsed:.2f}s]")
 
         reply = response.text.strip()
 
@@ -345,21 +374,79 @@ def ask_llm(user_input: str) -> str:
         return reply
 
     except Exception as e:
+        gemini_error = e
         err_msg = str(e).lower()
+        is_limit_error = any(k in err_msg for k in [
+            "rate limit", "429", "resource exhausted", "quota", "exceeded",
+            "token", "expired", "unauthorized", "401", "403", "forbidden"
+        ])
 
-        if "rate limit" in err_msg or "429" in err_msg or "resource exhausted" in err_msg:
-            return "I'm being rate-limited, sir. Give me a moment."
-        if "unauthorized" in err_msg or "401" in err_msg or "invalid api key" in err_msg or "api key" in err_msg:
+        if is_limit_error:
+            print(f"  ⚠ [Gemini limit reached: {type(e).__name__}] — trying fallback providers...")
+        else:
+            print(f"  ⚠ [Gemini Error]: {e} — trying fallback providers...")
+
+    # ── Fallback 1: Groq ──
+    if groq_client:
+        try:
+            start_time = time.time()
+            print("  🔄 [Fallback: Groq Cloud...]")
+            completion = groq_client.chat.completions.create(
+                model=GROQ_MODEL_NAME or "openai/gpt-oss-120b",
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_input},
+                ],
+                temperature=0.6,
+                max_tokens=4096,
+            )
+            elapsed = time.time() - start_time
+            reply = completion.choices[0].message.content or "I'll help you with that request."
+            print(f"  ➡ [Groq fallback responded in {elapsed:.2f}s]")
+            return reply
+        except Exception as e:
+            err_msg = str(e).lower()
+            if any(k in err_msg for k in ["rate limit", "429", "quota", "exceeded", "token", "expired"]):
+                print(f"  ⚠ [Groq also rate-limited: {type(e).__name__}] — trying Cerebras...")
+            else:
+                print(f"  ⚠ [Groq Error]: {e} — trying Cerebras...")
+
+    # ── Fallback 2: Cerebras ──
+    if cerebras_client:
+        try:
+            start_time = time.time()
+            print("  🔄 [Fallback: Cerebras Cloud...]")
+            response = cerebras_client.chat.completions.create(
+                model=CEREBRAS_MODEL_NAME or "cerebras-llama-3.3-70b",
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_input},
+                ],
+                temperature=0.6,
+                max_tokens=4096,
+            )
+            elapsed = time.time() - start_time
+            reply = response.choices[0].message.content or "I'll help you with that request."
+            print(f"  ➡ [Cerebras fallback responded in {elapsed:.2f}s]")
+            return reply
+        except Exception as e:
+            err_msg = str(e).lower()
+            if any(k in err_msg for k in ["rate limit", "429", "quota", "exceeded", "token", "expired"]):
+                print(f"  ⚠ [Cerebras also rate-limited: {type(e).__name__}]")
+            else:
+                print(f"  ⚠ [Cerebras Error]: {e}")
+
+    # ── All providers failed ──
+    if gemini_error:
+        err_msg = str(gemini_error).lower()
+        if any(k in err_msg for k in ["rate limit", "429", "quota", "exceeded", "token"]):
+            return "I'm being rate-limited across all providers, sir. Please wait a moment and try again."
+        if any(k in err_msg for k in ["unauthorized", "401", "invalid api key", "api key"]):
             return "My API key seems to be invalid, sir. Please check the configuration."
-        if "quota" in err_msg or "exceeded" in err_msg:
-            return "My API quota has been exhausted, sir. I'll need a top-up."
-        if "connection" in err_msg or "timeout" in err_msg or "deadline exceeded" in err_msg:
-            return "I'm having trouble reaching my servers, sir. Check your internet connection."
-        if "safety" in err_msg or "blocked" in err_msg or "harmful" in err_msg:
-            return "I'm unable to respond to that request, sir."
+        if "quota" in err_msg:
+            return "My API quota has been exhausted across all providers, sir."
 
-        print(f"  ⚠ [Gemini 3.1 Error]: {e}")
-        return "I encountered an unexpected error, sir. Please try again."
+    return "I encountered an unexpected error across all providers, sir. Please try again."
 
 
 # ============================================================================
